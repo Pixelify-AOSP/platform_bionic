@@ -112,7 +112,8 @@ static void read_callback_intercept(void* cookie, const char* name, const char* 
                                is_ro ? 0u : (serial & 0xffffffu));
         return;
     }
-    const char* effective_val = obscura_hide_get_prop_override(name);
+    char override_buffer[PROP_VALUE_MAX];
+    const char* effective_val = obscura_hide_get_prop_override(name, override_buffer);
     char buf[PROP_VALUE_MAX];
     if (!effective_val) {
         effective_val = value;
@@ -175,7 +176,8 @@ uint32_t __system_property_serial(const prop_info* pi) {
       return is_ro ? 0u : (real_serial & 0xffffffu);
   }
 
-  const char* override_val = obscura_hide_get_prop_override(name);
+  char override_buffer[PROP_VALUE_MAX];
+  const char* override_val = obscura_hide_get_prop_override(name, override_buffer);
   if (override_val) {
       return spoof_serial(is_ro, real_serial,
                           static_cast<uint32_t>(strlen(override_val)));

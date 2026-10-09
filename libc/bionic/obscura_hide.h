@@ -22,6 +22,7 @@ bool obscura_hide_should_filter_dirent(int dirfd, const char* name);
 
 void obscura_hide_spoof_stat(const char* path, struct stat* sb);
 void obscura_hide_spoof_statx(const char* path, struct statx* sx);
+void obscura_hide_spoof_statfs(const char* path, struct statfs* sf);
 void obscura_hide_spoof_fd_stat(int fd, struct stat* sb);
 void obscura_hide_spoof_fd_statx(int fd, unsigned mask, struct statx* sx);
 void obscura_hide_spoof_fd_statfs(int fd, struct statfs* sf);
@@ -35,7 +36,7 @@ int obscura_hide_filter_build_prop(const char* path);
 
 bool obscura_hide_should_spoof_prop(const char* name, char* value);
 bool obscura_hide_should_hide_prop(const char* name);
-const char* obscura_hide_get_prop_override(const char* name);
+const char* obscura_hide_get_prop_override(const char* name, char* buffer);
 
 ssize_t obscura_hide_readlink_post(char* buf, size_t size, ssize_t ret);
 

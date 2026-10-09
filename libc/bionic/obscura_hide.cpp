@@ -18,6 +18,7 @@
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
+#include <sys/system_properties.h>
 #include <unistd.h>
 #include <private/android_filesystem_config.h>
 
@@ -28,6 +29,16 @@
 #define HIDE_TRACKED_FD_LIMIT 32768
 #define HIDE_TRACKED_FD_WORD_BITS 64
 #define HIDE_TRACKED_FD_WORD_COUNT (HIDE_TRACKED_FD_LIMIT / HIDE_TRACKED_FD_WORD_BITS)
+
+#ifndef OVERLAYFS_SUPER_MAGIC
+#define OVERLAYFS_SUPER_MAGIC 0x794c7630
+#endif
+#ifndef EROFS_SUPER_MAGIC_V1
+#define EROFS_SUPER_MAGIC_V1 0xe0f5e1e2
+#endif
+#ifndef TMPFS_MAGIC
+#define TMPFS_MAGIC 0x01021994
+#endif
 
 struct PrefixEntry {
     const char* str;
@@ -45,7 +56,54 @@ static const PrefixEntry kDirParents[] = {
     PE("/system_ext"), PE("/system_ext/etc"),
     PE("/product"), PE("/product/etc"),
     PE("/vendor"), PE("/vendor/etc"),
+    PE("/odm"), PE("/odm/etc"),
+    PE("/etc"),
     PE("/sdcard"), PE("/data/media/0"),
+    { nullptr, 0 }
+};
+
+static const PrefixEntry kFrameworkDirs[] = {
+    PE("/system/framework"),
+    PE("/system_ext/framework"),
+    PE("/product/framework"),
+    { nullptr, 0 }
+};
+
+static const PrefixEntry kRomArtifactPrefixes[] = {
+    PE("org.lineageos."),
+    PE("org.libremobileos."),
+    PE("com.crdroid."),
+    PE("lineage-sdk"),
+    PE("lineagesettings"),
+    PE("co.aospa."),
+    PE("com.android.axion."),
+    PE("org.lunaris."),
+    PE("org.omnirom."),
+    PE("org.protonaosp."),
+    PE("ascp."),
+    PE("org.ascp."),
+    { nullptr, 0 }
+};
+
+static const PrefixEntry kProcFilterKeywords[] = {
+    PE("lineage"), PE("Lineage"), PE("crdroid"), PE("crDroid"),
+    PE("omnirom"), PE("aospa"), PE("ascp"), PE("lunaris"), PE("paranoid"),
+    { nullptr, 0 }
+};
+
+static const PrefixEntry kConfigDirs[] = {
+    PE("/system/etc/selinux"),      PE("/system_ext/etc/selinux"),
+    PE("/product/etc/selinux"),     PE("/vendor/etc/selinux"),
+    PE("/odm/etc/selinux"),
+    PE("/system/etc/init"),         PE("/system_ext/etc/init"),
+    PE("/product/etc/init"),        PE("/vendor/etc/init"),
+    PE("/odm/etc/init"),
+    PE("/system/etc/permissions"),  PE("/system_ext/etc/permissions"),
+    PE("/product/etc/permissions"), PE("/vendor/etc/permissions"),
+    PE("/system/etc/sysconfig"),    PE("/system_ext/etc/sysconfig"),
+    PE("/product/etc/sysconfig"),
+    PE("/system/etc/vintf"),        PE("/system_ext/etc/vintf"),
+    PE("/product/etc/vintf"),       PE("/vendor/etc/vintf"),
     { nullptr, 0 }
 };
 
@@ -190,8 +248,76 @@ static inline int raw_statfs(const char* path, struct statfs* sf) {
 #endif
 }
 
-static bool compute_allowlisted(bool* out_is_specialized) {
-    if (out_is_specialized) *out_is_specialized = false;
+static bool read_cmdline_name(char* out, size_t out_size) {
+    if (out_size == 0) return false;
+    int fd = raw_openat("/proc/self/cmdline", O_RDONLY);
+    if (fd < 0) return false;
+
+    ssize_t n = raw_read(fd, out, out_size - 1);
+    raw_close(fd);
+    if (n <= 0) return false;
+
+    out[n] = '\0';
+    if (char* colon = strchr(out, ':')) *colon = '\0';
+    return true;
+}
+
+static bool name_is_zygote(const char* name) {
+    size_t len = strlen(name);
+    static const char kZygoteSuffix[] = "_zygote";
+    size_t slen = sizeof(kZygoteSuffix) - 1;
+    if (len >= slen && strcmp(name + len - slen, kZygoteSuffix) == 0) return true;
+    if (strcmp(name, "zygote") == 0 || strcmp(name, "zygote64") == 0) return true;
+    if (strcmp(name, "usap32") == 0 || strcmp(name, "usap64") == 0) return true;
+    if (strcmp(name, "app_process") == 0 || strcmp(name, "app_process64") == 0) return true;
+    if (strcmp(name, "<pre-initialized>") == 0 || name[0] == '\0') return true;
+    if (strstr(name, "system_server") != nullptr) return true;
+    return false;
+}
+
+static bool compute_exempt(bool* is_zygote) {
+    *is_zygote = false;
+
+    char name[256];
+    if (!read_cmdline_name(name, sizeof(name))) return false;
+
+    if (name_is_zygote(name)) { *is_zygote = true; return true; }
+
+    for (const char* const* p = kAllowlistedPackages; *p; ++p) {
+        if (strcmp(name, *p) == 0) return true;
+    }
+    return false;
+}
+
+static bool is_exempt_process() {
+    static _Atomic(pid_t) cached_pid = -1;
+    static _Atomic(bool) cached_value = false;
+    pid_t cur = getpid();
+    if (atomic_load_explicit(&cached_pid, memory_order_acquire) == cur) {
+        return atomic_load_explicit(&cached_value, memory_order_acquire);
+    }
+
+    bool is_zygote = false;
+    bool result = compute_exempt(&is_zygote);
+
+    if (!is_zygote) {
+        atomic_store_explicit(&cached_value, result, memory_order_release);
+        atomic_store_explicit(&cached_pid, cur, memory_order_release);
+    }
+    return result;
+}
+
+static bool is_app_process() {
+    if ((getuid() % AID_USER_OFFSET) < AID_APP_START) return false;
+    if (is_exempt_process()) return false;
+    return true;
+}
+
+#define DROIDGUARD_PROCESS_NAME "com.google.android.gms.unstable"
+
+static bool compute_droidguard(bool* resolved) {
+    *resolved = false;
+
     int fd = raw_openat("/proc/self/cmdline", O_RDONLY);
     if (fd < 0) return false;
 
@@ -201,45 +327,30 @@ static bool compute_allowlisted(bool* out_is_specialized) {
     if (n <= 0) return false;
 
     cmdline[n] = '\0';
-
-    // If still in generic unspecialized zygote/app_process state, do not hide and do not cache yet
-    if (strcmp(cmdline, "zygote") == 0 || strcmp(cmdline, "zygote64") == 0 ||
-        strcmp(cmdline, "app_process") == 0 || strcmp(cmdline, "app_process64") == 0 ||
-        cmdline[0] == '\0') {
-        return true;
+    if (strncmp(cmdline, "zygote", 6) == 0 || strcmp(cmdline, "<pre-initialized>") == 0) {
+        return false;
     }
 
-    if (char* colon = strchr(cmdline, ':')) *colon = '\0';
-
-    if (out_is_specialized) *out_is_specialized = true;
-
-    // Exempt Zygote daemons, AppZygotes, WebViewZygote, and system server
-    if (strstr(cmdline, "zygote") != nullptr ||
-        strstr(cmdline, "Zygote") != nullptr ||
-        strstr(cmdline, "system_server") != nullptr) {
-        return true;
-    }
-
-    for (const char* const* p = kAllowlistedPackages; *p; ++p) {
-        if (strcmp(cmdline, *p) == 0) return true;
-    }
-    return false;
+    *resolved = true;
+    return strcmp(cmdline, DROIDGUARD_PROCESS_NAME) == 0;
 }
 
-static bool is_app_process() {
-    uid_t uid = getuid();
-    if ((uid % AID_USER_OFFSET) < AID_APP_START) return false;
+static bool is_droidguard_process() {
+    static _Atomic(pid_t) cached_pid = -1;
+    static _Atomic(bool) cached_value = false;
 
-    static _Atomic(int) cached_allow = 0; // 0=uninit, 1=allowlisted, 2=app_not_allowlisted
-    int val = atomic_load_explicit(&cached_allow, memory_order_acquire);
-    if (val != 0) return val == 2;
-
-    bool is_specialized = false;
-    bool allow = compute_allowlisted(&is_specialized);
-    if (is_specialized) {
-        atomic_store_explicit(&cached_allow, allow ? 1 : 2, memory_order_release);
+    pid_t cur = getpid();
+    if (atomic_load_explicit(&cached_pid, memory_order_acquire) == cur) {
+        return atomic_load_explicit(&cached_value, memory_order_acquire);
     }
-    return !allow;
+
+    bool resolved = false;
+    bool result = compute_droidguard(&resolved);
+    if (resolved) {
+        atomic_store_explicit(&cached_value, result, memory_order_release);
+        atomic_store_explicit(&cached_pid, cur, memory_order_release);
+    }
+    return result;
 }
 
 static const char* path_basename(const char* path) {
@@ -250,6 +361,40 @@ static const char* path_basename(const char* path) {
 static bool path_parent_equals(const char* path, const char* parent, size_t plen) {
     if (strncmp(path, parent, plen) != 0) return false;
     return path[plen] == '/';
+}
+
+static bool basename_is_rom_artifact(const char* name) {
+    for (const PrefixEntry* p = kRomArtifactPrefixes; p->str; ++p) {
+        if (strncmp(name, p->str, p->len) == 0) return true;
+    }
+    return false;
+}
+
+static bool name_has_rom_keyword(const char* name) {
+    for (const PrefixEntry* kw = kProcFilterKeywords; kw->str; ++kw) {
+        if (strstr(name, kw->str) != nullptr) return true;
+    }
+    return false;
+}
+
+static bool dir_is_config(const char* dir_path) {
+    for (const PrefixEntry* d = kConfigDirs; d->str; ++d) {
+        if (strcmp(dir_path, d->str) == 0) return true;
+    }
+    return false;
+}
+
+static bool is_rom_framework_artifact(const char* path) {
+    const char* rest = nullptr;
+    for (const PrefixEntry* d = kFrameworkDirs; d->str; ++d) {
+        if (strncmp(path, d->str, d->len) == 0 && path[d->len] == '/') {
+            rest = path + d->len + 1;
+            break;
+        }
+    }
+    if (!rest) return false;
+    const char* slash = strrchr(rest, '/');
+    return basename_is_rom_artifact(slash ? slash + 1 : rest);
 }
 
 static bool is_blocked_dir(const char* path) {
@@ -283,6 +428,7 @@ static bool is_rom_path(const char* path) {
     }
 
     if (is_blocked_dir(clean)) return true;
+    if (is_rom_framework_artifact(clean)) return true;
     return false;
 }
 
@@ -322,6 +468,7 @@ bool obscura_hide_should_block_at(int dirfd, const char* path) {
             for (const char* const* dn = kBlockedDirnames; *dn; ++dn) {
                 if (strcmp(base, *dn) == 0) { candidate = true; break; }
             }
+            if (!candidate && basename_is_rom_artifact(base)) candidate = true;
         }
         if (candidate) {
             char dir_path[256];
@@ -341,19 +488,32 @@ bool obscura_hide_should_filter_dirent(int dirfd, const char* name) {
     if (!name || reinterpret_cast<uintptr_t>(name) < 0x1000000) return false;
     if (!is_app_process()) return false;
 
-    bool name_match = false;
-    for (const char* const* dn = kBlockedDirnames; *dn; ++dn) {
-        if (strcmp(name, *dn) == 0) { name_match = true; break; }
+    if (name[0] == '.' && (name[1] == '\0'
+            || (name[1] == '.' && name[2] == '\0'))) {
+        return false;
     }
-    if (!name_match) return false;
+
+    bool maybe = false;
+    for (const char* const* dn = kBlockedDirnames; *dn; ++dn) {
+        if (strcmp(name, *dn) == 0) { maybe = true; break; }
+    }
+    if (!maybe && basename_is_rom_artifact(name)) maybe = true;
+    if (!maybe && name_has_rom_keyword(name)) maybe = true;
+    if (!maybe) return false;
 
     int saved_errno = errno;
     bool result = false;
 
-    char dir_path[256];
+    char dir_path[384];
     if (resolve_fd_path(dirfd, dir_path, sizeof(dir_path))) {
-        for (const PrefixEntry* pp = kDirParents; pp->str; ++pp) {
-            if (strcmp(dir_path, pp->str) == 0) { result = true; break; }
+        char full_path[640];
+        int n = snprintf(full_path, sizeof(full_path), "%s/%s", dir_path, name);
+        if (n > 0 && static_cast<size_t>(n) < sizeof(full_path)) {
+            if (is_rom_path(full_path)) {
+                result = true;
+            } else if (dir_is_config(dir_path) && name_has_rom_keyword(name)) {
+                result = true;
+            }
         }
     }
 
@@ -417,7 +577,7 @@ ssize_t obscura_hide_readlink_post(char* buf, size_t size, ssize_t ret) {
 }
 
 enum ProcFilterType {
-    PROC_FILTER_NONE, PROC_FILTER_MOUNTS,
+    PROC_FILTER_NONE, PROC_FILTER_MAPS, PROC_FILTER_MOUNTS,
     PROC_FILTER_MOUNTINFO, PROC_FILTER_FILESYSTEMS, PROC_FILTER_CMDLINE,
 };
 
@@ -438,10 +598,36 @@ static ProcFilterType get_proc_filter_type(const char* path) {
     }
 
     if (!leaf) return PROC_FILTER_NONE;
-    if (strcmp(leaf, "mounts") == 0) return PROC_FILTER_MOUNTS;
-    if (strcmp(leaf, "mountinfo") == 0) return PROC_FILTER_MOUNTINFO;
+
+    const char* leaf_base = strrchr(leaf, '/');
+    leaf_base = leaf_base ? leaf_base + 1 : leaf;
+
+    if (strcmp(leaf_base, "maps") == 0 || strcmp(leaf_base, "smaps") == 0) return PROC_FILTER_MAPS;
+    if (strcmp(leaf_base, "mounts") == 0) return PROC_FILTER_MOUNTS;
+    if (strcmp(leaf_base, "mountinfo") == 0) return PROC_FILTER_MOUNTINFO;
 
     return PROC_FILTER_NONE;
+}
+
+static bool line_has_blocked_segment(const char* line) {
+    const char* path = strchr(line, '/');
+    if (!path) return false;
+
+    if (is_rom_framework_artifact(path)) return true;
+
+    for (const PrefixEntry* kw = kProcFilterKeywords; kw->str; ++kw) {
+        const char* p = path;
+        while ((p = strstr(p, kw->str)) != nullptr) {
+            char before = (p == path) ? '/' : *(p - 1);
+            char after = *(p + kw->len);
+            if ((before == '/' || before == '.' || before == '-') &&
+                (after == '/' || after == '.' || after == '-' || after == '\0' || after == '\n' || after == ' ')) {
+                return true;
+            }
+            p += kw->len;
+        }
+    }
+    return false;
 }
 
 static bool line_contains_any(const char* line, const char* const* keywords) {
@@ -453,6 +639,7 @@ static bool line_contains_any(const char* line, const char* const* keywords) {
 
 static bool should_filter_line(ProcFilterType type, const char* line) {
     switch (type) {
+        case PROC_FILTER_MAPS: return line_has_blocked_segment(line);
         case PROC_FILTER_MOUNTS:
         case PROC_FILTER_MOUNTINFO: return line_contains_any(line, kMountFilterKeywords);
         case PROC_FILTER_FILESYSTEMS: return strstr(line, "overlay") != nullptr;
@@ -499,11 +686,35 @@ static int filter_file_with(const char* path, LinePredicate drop_fn, LineWriter 
     char* content = read_file_raw(path, &file_size);
     if (!content) return -1;
 
+    bool needs_filter = false;
+    char* line = content;
+    char* end = content + file_size;
+    while (line < end) {
+        char* next_line = strchr(line, '\n');
+        size_t line_len = next_line ? static_cast<size_t>(next_line - line + 1) : static_cast<size_t>(end - line);
+
+        char saved = line[line_len];
+        line[line_len] = '\0';
+
+        if (drop_fn(line, ctx)) {
+            needs_filter = true;
+            line[line_len] = saved;
+            break;
+        }
+
+        line[line_len] = saved;
+        line += line_len;
+    }
+
+    if (!needs_filter) {
+        free(content);
+        return -1;
+    }
+
     int mem_fd = create_encoded_memfd(path);
     if (mem_fd < 0) { free(content); return -1; }
 
-    char* line = content;
-    char* end = content + file_size;
+    line = content;
     while (line < end) {
         char* next_line = strchr(line, '\n');
         size_t line_len = next_line ? static_cast<size_t>(next_line - line + 1) : static_cast<size_t>(end - line);
@@ -633,34 +844,32 @@ int obscura_hide_filter_proc(const char* path) {
     return mem_fd;
 }
 
-static const char* const kSepolicyFilterPaths[] = {
-    "/system/etc/selinux/plat_service_contexts", "/system/etc/selinux/plat_seapp_contexts",
-    "/system/etc/selinux/plat_file_contexts", "/system/etc/selinux/plat_property_contexts",
-    "/system/etc/selinux/plat_sepolicy.cil", "/system_ext/etc/selinux/system_ext_service_contexts",
-    "/system_ext/etc/selinux/system_ext_seapp_contexts", "/system_ext/etc/selinux/system_ext_file_contexts",
-    "/system_ext/etc/selinux/system_ext_property_contexts", "/system_ext/etc/selinux/system_ext_sepolicy.cil",
-    "/product/etc/selinux/product_service_contexts", "/product/etc/selinux/product_seapp_contexts",
-    "/product/etc/selinux/product_file_contexts", "/product/etc/selinux/product_property_contexts",
-    "/vendor/etc/selinux/vendor_file_contexts", "/vendor/etc/selinux/vendor_service_contexts",
-    "/vendor/etc/selinux/vendor_hwservice_contexts", "/vendor/etc/selinux/vendor_property_contexts",
-    "/vendor/etc/selinux/vendor_sepolicy.cil", "/vendor/etc/selinux/plat_pub_versioned.cil", nullptr
-};
+static bool is_selinux_policy_path(const char* path) {
+    if (!strstr(path, "/selinux/")) return false;
+    const char* base = path_basename(path);
+    return strstr(base, "_contexts") != nullptr
+        || strstr(base, "sepolicy.cil") != nullptr;
+}
+
+static bool line_has_rom_keyword(const char* line) {
+    for (const PrefixEntry* kw = kProcFilterKeywords; kw->str; ++kw) {
+        if (strstr(line, kw->str) != nullptr) return true;
+    }
+    return false;
+}
+
+static bool drop_sepolicy_line(const char* line, void*) {
+    return line_has_rom_keyword(line);
+}
 
 int obscura_hide_filter_sepolicy(const char* path) {
-    if (!path) return -1;
     if (!is_app_process()) return -1;
     if (!path || reinterpret_cast<uintptr_t>(path) < 0x1000000) return -1;
 
     int saved_errno = errno;
-    bool match = false;
-    for (const char* const* p = kSepolicyFilterPaths; *p; ++p) {
-        if (strcmp(path, *p) == 0) { match = true; break; }
-    }
-    if (!match) { errno = saved_errno; return -1; }
+    if (!is_selinux_policy_path(path)) { errno = saved_errno; return -1; }
 
-    int mem_fd = filter_file_with(path, [](const char* line, void*) {
-        return strstr(line, "lineage") != nullptr || strstr(line, "ascp") != nullptr || strstr(line, "paranoid") != nullptr;
-    }, write_line_raw, nullptr);
+    int mem_fd = filter_file_with(path, drop_sepolicy_line, write_line_raw, nullptr);
     errno = saved_errno;
     return mem_fd;
 }
@@ -789,6 +998,7 @@ static const char* const kSpoofedEmptyProps[] = {
     "init.svc_debug_pid.adb_root",
     "init.svc.adb_root",
     "service.adb.root",
+    "sys.oem_unlock_allowed",
     nullptr
 };
 
@@ -797,17 +1007,187 @@ static const PropOverride kSpoofedValueProps[] = {
     {"ro.debuggable", "0"},
     {"ro.build.type", "user"},
     {"ro.build.tags", "release-keys"},
+    {"ro.system.build.type", "user"},
+    {"ro.system.build.tags", "release-keys"},
+    {"ro.vendor.build.type", "user"},
+    {"ro.vendor.build.tags", "release-keys"},
     {"ro.secure", "1"},
     {"ro.adb.secure", "1"},
+    {"ro.boot.verifiedbootstate", "green"},
+    {"vendor.boot.verifiedbootstate", "green"},
+    {"ro.boot.vbmeta.device_state", "locked"},
+    {"vendor.boot.vbmeta.device_state", "locked"},
+    {"ro.boot.flash.locked", "1"},
+    {"ro.boot.veritymode", "enforcing"},
+    {"ro.secureboot.lockstate", "locked"},
     {nullptr, nullptr}
 };
 
-const char* obscura_hide_get_prop_override(const char* name) {
+struct DynamicPropOverride { const char* name; const char* staging_name; };
+static const DynamicPropOverride kDynamicProductProps[] = {
+    {"ro.product.manufacturer",        "persist.sys.pif.product.manufacturer"},
+    {"ro.product.brand",               "persist.sys.pif.product.brand"},
+    {"ro.product.model",               "persist.sys.pif.product.model"},
+    {"ro.product.device",              "persist.sys.pif.product.device"},
+    {"ro.product.name",                "persist.sys.pif.product.name"},
+    {"ro.product.system.manufacturer", "persist.sys.pif.product.manufacturer"},
+    {"ro.product.system.brand",        "persist.sys.pif.product.brand"},
+    {"ro.product.system.model",        "persist.sys.pif.product.model"},
+    {"ro.product.vendor.manufacturer", "persist.sys.pif.product.manufacturer"},
+    {"ro.product.vendor.brand",        "persist.sys.pif.product.brand"},
+    {"ro.product.vendor.model",        "persist.sys.pif.product.model"},
+    {"ro.build.product",               "persist.sys.pif.product.device"},
+    {"ro.build.description",           "persist.sys.pif.build.description"},
+    {"ro.build.flavor",                "persist.sys.pif.build.flavor"},
+    {nullptr, nullptr}
+};
+
+static const char* find_product_partition_staging(const char* name) {
+    static const char kPrefix[] = "ro.product.";
+    if (strncmp(name, kPrefix, sizeof(kPrefix) - 1) != 0) return nullptr;
+    const char* partition = name + sizeof(kPrefix) - 1;
+    const char* dot = partition;
+    while (*dot && *dot != '.') ++dot;
+    if (dot == partition || *dot != '.') return nullptr;
+    const char* field = dot + 1;
+    for (const char* c = field; *c; ++c) {
+        if (*c == '.') return nullptr;
+    }
+    if (strcmp(field, "manufacturer") == 0) return "persist.sys.pif.product.manufacturer";
+    if (strcmp(field, "brand") == 0) return "persist.sys.pif.product.brand";
+    if (strcmp(field, "model") == 0) return "persist.sys.pif.product.model";
+    if (strcmp(field, "device") == 0) return "persist.sys.pif.product.device";
+    if (strcmp(field, "name") == 0) return "persist.sys.pif.product.name";
+    return nullptr;
+}
+
+struct DynamicSuffixOverride { const char* suffix; size_t suffix_len; const char* staging_name; };
+#define DYNAMIC_SUFFIX(suffix, staging) { suffix, sizeof(suffix) - 1, staging }
+static const DynamicSuffixOverride kDynamicSuffixProps[] = {
+    DYNAMIC_SUFFIX(".build.id",            "persist.sys.pif.build.id"),
+    DYNAMIC_SUFFIX(".security_patch",      "persist.sys.pif.security_patch"),
+    DYNAMIC_SUFFIX("api_level",            "persist.sys.pif.api_level"),
+    DYNAMIC_SUFFIX(".real_security_patch", "persist.sys.pif.security_patch"),
+    DYNAMIC_SUFFIX(".build.type",          "persist.sys.pif.build.type"),
+    DYNAMIC_SUFFIX(".build.tags",          "persist.sys.pif.build.tags"),
+    {nullptr, 0, nullptr}
+};
+
+static const PropOverride kDroidGuardValueProps[] = {
+    {"init.svc.adbd", "stopped"},
+    {"sys.usb.state", "mtp"},
+    {nullptr, nullptr}
+};
+
+static const DynamicSuffixOverride* find_dynamic_suffix_override(const char* name) {
+    if (strncmp(name, "ro.", 3) != 0) return nullptr;
+    size_t len = strlen(name);
+    for (const DynamicSuffixOverride* o = kDynamicSuffixProps; o->suffix; ++o) {
+        if (len > o->suffix_len && strcmp(name + len - o->suffix_len, o->suffix) == 0) return o;
+    }
+    return nullptr;
+}
+
+#define PIF_STAGING_PROP_PREFIX "persist.sys.pif."
+
+static bool is_hidden_staging_prop(const char* name) {
+    return strncmp(name, PIF_STAGING_PROP_PREFIX, sizeof(PIF_STAGING_PROP_PREFIX) - 1) == 0 &&
+           !is_droidguard_process();
+}
+
+#define PIF_CUSTOM_COUNT_PROP "persist.sys.pif.x.count"
+#define PIF_CUSTOM_SLOT_PREFIX "persist.sys.pif.x."
+#define PIF_CUSTOM_SLOT_MAX 32
+
+static const char* find_custom_prop_override(const char* name, char* buffer, bool wildcard) {
+    if (strncmp(name, PIF_STAGING_PROP_PREFIX, sizeof(PIF_STAGING_PROP_PREFIX) - 1) == 0) {
+        return nullptr;
+    }
+    char raw[PROP_VALUE_MAX];
+    if (__system_property_get(PIF_CUSTOM_COUNT_PROP, raw) <= 0) return nullptr;
+    int count = 0;
+    for (const char* c = raw; *c >= '0' && *c <= '9' && count < 1000; ++c) {
+        count = count * 10 + (*c - '0');
+    }
+    if (count > PIF_CUSTOM_SLOT_MAX) count = PIF_CUSTOM_SLOT_MAX;
+
+    const size_t name_len = strlen(name);
+    char slot[sizeof(PIF_CUSTOM_SLOT_PREFIX) + 3];
+    memcpy(slot, PIF_CUSTOM_SLOT_PREFIX, sizeof(PIF_CUSTOM_SLOT_PREFIX) - 1);
+    for (int i = 0; i < count; ++i) {
+        char* p = slot + sizeof(PIF_CUSTOM_SLOT_PREFIX) - 1;
+        if (i >= 10) *p++ = static_cast<char>('0' + i / 10);
+        *p++ = static_cast<char>('0' + i % 10);
+        *p = '\0';
+
+        char entry[PROP_VALUE_MAX];
+        if (__system_property_get(slot, entry) <= 0) continue;
+        char* eq = entry;
+        while (*eq && *eq != '=') ++eq;
+        if (*eq != '=') continue;
+        *eq = '\0';
+        const char* key = entry;
+        const char* value = eq + 1;
+
+        bool match;
+        if (key[0] == '*') {
+            if (!wildcard) continue;
+            const size_t suffix_len = strlen(key + 1);
+            match = suffix_len > 0 && name_len >= suffix_len &&
+                    strcmp(name + name_len - suffix_len, key + 1) == 0;
+        } else {
+            if (wildcard) continue;
+            match = strcmp(key, name) == 0;
+        }
+        if (!match) continue;
+        strcpy(buffer, value);
+        return buffer;
+    }
+    return nullptr;
+}
+
+const char* obscura_hide_get_prop_override(const char* name, char* buffer) {
     if (!name || reinterpret_cast<uintptr_t>(name) < 0x1000000) return nullptr;
     if (!obscura_hide_is_app_process()) return nullptr;
 
+    const bool droidguard = is_droidguard_process();
+    if (droidguard) {
+        if (const char* v = find_custom_prop_override(name, buffer, false)) return v;
+    }
+
     for (const PropOverride* o = kSpoofedValueProps; o->name; ++o) {
         if (strcmp(name, o->name) == 0) return o->value;
+    }
+
+    for (const DynamicPropOverride* o = kDynamicProductProps; o->name; ++o) {
+        if (strcmp(name, o->name) == 0) {
+            if (!droidguard) return nullptr;
+            if (!buffer) return nullptr;
+            int len = __system_property_get(o->staging_name, buffer);
+            if (len > 0) return buffer;
+            return nullptr;
+        }
+    }
+
+    if (const char* staging = find_product_partition_staging(name)) {
+        if (!droidguard) return nullptr;
+        if (!buffer) return nullptr;
+        int len = __system_property_get(staging, buffer);
+        if (len > 0) return buffer;
+        return nullptr;
+    }
+
+    if (const DynamicSuffixOverride* o = find_dynamic_suffix_override(name)) {
+        if (!droidguard) return nullptr;
+        if (!buffer) return nullptr;
+        int len = __system_property_get(o->staging_name, buffer);
+        if (len > 0) return buffer;
+    }
+
+    for (const PropOverride* o = kDroidGuardValueProps; o->name; ++o) {
+        if (strcmp(name, o->name) == 0) {
+            return droidguard ? o->value : nullptr;
+        }
     }
 
     size_t nlen = strlen(name);
@@ -822,9 +1202,7 @@ const char* obscura_hide_get_prop_override(const char* name) {
         return "user";
     }
 
-    if (strcmp(name, "init.svc.adbd") == 0) {
-        return "stopped";
-    }
+    if (droidguard) return find_custom_prop_override(name, buffer, true);
 
     return nullptr;
 }
@@ -835,12 +1213,18 @@ bool obscura_hide_should_spoof_prop(const char* name, char* value) {
     if (reinterpret_cast<uintptr_t>(value) < 0x1000000) return false;
     if (!obscura_hide_is_app_process()) return false;
 
+    if (is_hidden_staging_prop(name)) {
+        value[0] = '\0';
+        return true;
+    }
+
     if (obscura_hide_should_hide_prop(name)) {
         value[0] = '\0';
         return true;
     }
 
-    const char* override_val = obscura_hide_get_prop_override(name);
+    char override_buf[PROP_VALUE_MAX];
+    const char* override_val = obscura_hide_get_prop_override(name, override_buf);
     if (override_val) {
         strcpy(value, override_val);
         return true;
@@ -862,10 +1246,14 @@ bool obscura_hide_should_hide_prop(const char* name) {
     if (!name || reinterpret_cast<uintptr_t>(name) < 0x1000000) return false;
     if (!obscura_hide_is_app_process()) return false;
 
+    if (is_hidden_staging_prop(name)) return true;
+
     if (strncmp(name, "ro.ascp.", 8) == 0 ||
         strncmp(name, "ro.paranoid.", 12) == 0 ||
         strncmp(name, "ro.lineage.", 11) == 0 ||
         strncmp(name, "ro.custom.", 10) == 0 ||
+        strncmp(name, "sys.tee_simulator.", 18) == 0 ||
+        strncmp(name, "sys.keystore_compat.", 20) == 0 ||
         strstr(name, "lineage") != nullptr) {
         return true;
     }
@@ -944,20 +1332,33 @@ void obscura_hide_spoof_fd_statx(int fd, unsigned mask, struct statx* sx) {
     errno = saved_errno;
 }
 
+static void normalize_statfs_type(struct statfs* sf) {
+    if (sf->f_type == static_cast<decltype(sf->f_type)>(OVERLAYFS_SUPER_MAGIC)) {
+        sf->f_type = static_cast<decltype(sf->f_type)>(EROFS_SUPER_MAGIC_V1);
+    }
+}
+
+void obscura_hide_spoof_statfs(const char* path, struct statfs* sf) {
+    if (!is_app_process() || !path || !sf) return;
+    normalize_statfs_type(sf);
+}
+
 void obscura_hide_spoof_fd_statfs(int fd, struct statfs* sf) {
     if (fd < 0 || !sf) return;
-    if (!is_tracked_fd(fd)) return;
     if (!is_app_process()) return;
 
     int saved_errno = errno;
-    char real_path[512];
-    if (resolve_encoded_memfd_path(fd, real_path, sizeof(real_path))) {
-        struct statfs real_sf;
-        if (raw_statfs(real_path, &real_sf) == 0) {
-            *sf = real_sf;
-        } else {
-            sf->f_type = PROC_SUPER_MAGIC;
+    if (is_tracked_fd(fd)) {
+        char real_path[512];
+        if (resolve_encoded_memfd_path(fd, real_path, sizeof(real_path))) {
+            struct statfs real_sf;
+            if (raw_statfs(real_path, &real_sf) == 0) {
+                *sf = real_sf;
+            } else {
+                sf->f_type = PROC_SUPER_MAGIC;
+            }
         }
     }
+    normalize_statfs_type(sf);
     errno = saved_errno;
 }
