@@ -1280,6 +1280,14 @@ bool obscura_hide_should_hide_prop(const char* name) {
         return true;
     }
 
+    if (strncmp(name, "persist.sys.pihooks", 19) == 0 ||
+        strncmp(name, "persist.sys.pixelprops", 22) == 0 ||
+        strncmp(name, "persist.sys.entryhooks", 22) == 0 ||
+        strncmp(name, "persist.sys.spoof", 17) == 0 ||
+        strncmp(name, "persist.sys.pif.", 16) == 0) {
+        return true;
+    }
+
     for (const char* const* p = kSpoofedEmptyProps; *p; ++p) {
         if (strcmp(name, *p) == 0) return true;
     }
