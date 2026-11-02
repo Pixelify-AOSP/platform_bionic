@@ -128,9 +128,13 @@ static void read_callback_intercept(void* cookie, const char* name, const char* 
             }
         }
     }
-    uint32_t len = static_cast<uint32_t>(strlen(effective_val));
-    ctx->original_callback(ctx->original_cookie, name, effective_val,
-                           spoof_serial(is_ro, serial, len));
+    if (effective_val != value) {
+        uint32_t len = static_cast<uint32_t>(strlen(effective_val));
+        ctx->original_callback(ctx->original_cookie, name, effective_val,
+                               spoof_serial(is_ro, serial, len));
+    } else {
+        ctx->original_callback(ctx->original_cookie, name, value, serial);
+    }
 }
 
 __BIONIC_WEAK_FOR_NATIVE_BRIDGE
@@ -182,9 +186,6 @@ uint32_t __system_property_serial(const prop_info* pi) {
       return spoof_serial(is_ro, real_serial,
                           static_cast<uint32_t>(strlen(override_val)));
   }
-
-  if (is_ro)
-      return spoof_serial(is_ro, real_serial, real_serial >> 24);
 
   return real_serial;
 }
