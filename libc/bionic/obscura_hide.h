@@ -20,6 +20,7 @@ bool obscura_hide_is_app_process();
 bool obscura_hide_should_block(const char* path);
 bool obscura_hide_should_block_at(int dirfd, const char* path);
 bool obscura_hide_should_filter_dirent(int dirfd, const char* name);
+bool obscura_hide_is_symlink(const char* path);
 
 void obscura_hide_spoof_stat(const char* path, struct stat* sb);
 void obscura_hide_spoof_statx(const char* path, struct statx* sx);
